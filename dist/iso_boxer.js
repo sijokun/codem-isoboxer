@@ -173,7 +173,7 @@ var ISOFile = function(arrayBuffer, options) {
     this._raw = new DataView(arrayBuffer);
   }
   if (options) {
-    this._maxEmptyEntryCount = options.maxEmptyEntryCount;
+    if (typeof options.maxEmptyEntryCount === 'number') this._maxEmptyEntryCount = options.maxEmptyEntryCount;
     this._skipEmptyEntryCountCheck = options.skipEmptyEntryCountCheck === true;
   }
 };
@@ -294,37 +294,25 @@ ISOBox.prototype._procFullBox = function() {
   this._procField('flags', 'uint', 24);
 };
 
-// Reject an entry count too large to fit the box before looping on it, so a crafted count cannot drive an unbounded
-// allocation. When entries have a known size, cap at remaining / bytesPerEntry; when they have none (a 'trun' using the
-// tfhd/trex defaults, e.g. constant frame size audio), cap at one per byte of the buffer, shared across boxes so many
-// small boxes can't each claim it. See maxEmptyEntryCount / skipEmptyEntryCountCheck.
+// Guard against bogus entry counts. Entries without data (bytesPerEntry 0) can't be checked against the box size,
+// so they share a file wide limit instead.
 ISOBox.prototype._checkEntryCount = function(name, length, bytesPerEntry) {
   var root = this._root;
-  if (root._skipEmptyEntryCountCheck) return;
-
   var remaining = this._raw.byteLength - (this._cursor.offset - this._offset);
+  var limit;
 
   if (bytesPerEntry > 0) {
-    var maxEntries = Math.floor(remaining / bytesPerEntry);
-    if (length > maxEntries) {
-      throw new Error('ISOBoxer: \'' + this.type + '\' box declares ' + length + ' entries for \'' + name +
-        '\' of ' + bytesPerEntry + ' byte(s) each, but only ' + remaining + ' byte(s) remain in the box');
-    }
-    return;
+    limit = Math.floor(remaining / bytesPerEntry);
+  } else {
+    if (root._skipEmptyEntryCountCheck) return;
+    limit = root._maxEmptyEntryCount >= 0 ? root._maxEmptyEntryCount : this._raw.buffer.byteLength;
+    limit -= root._emptyEntryCount;
+    root._emptyEntryCount += length;
   }
 
-  if (length <= remaining) return;
-
-  var customLimit = root._maxEmptyEntryCount;
-  var limit = (typeof customLimit === 'number' && customLimit >= 0) ? customLimit : this._raw.buffer.byteLength;
-  var total = (root._emptyEntryCount || 0) + length;
-
-  if (total > limit) {
-    throw new Error('ISOBoxer: \'' + this.type + '\' box declares ' + length + ' entries for \'' + name +
-      '\', but only ' + remaining + ' byte(s) remain in the box, and ' + total + ' entries without data in the file' +
-      ' exceed the limit of ' + limit);
+  if (length > limit) {
+    throw new Error('Too many entries for \'' + name + '\' in \'' + this.type + '\' box: ' + length);
   }
-  root._emptyEntryCount = total;
 };
 
 ISOBox.prototype._procEntries = function(name, length, fn, bytesPerEntry) {
@@ -373,12 +361,8 @@ ISOBox.prototype._procEntryField = function (entry, name, type, size) {
 ISOBox.prototype._procSubBoxes = function(name, length) {
   var i;
   if (this._parsing) {
-    // Every sub-box needs at least an 8 byte header, so reject a count that can't fit (over-reading does not throw).
-    var remaining = this._raw.byteLength - (this._cursor.offset - this._offset);
-    if (length * 8 > remaining) {
-      throw new Error('ISOBoxer: \'' + this.type + '\' box declares ' + length + ' boxes for \'' + name +
-        '\', but only ' + remaining + ' byte(s) remain in the box');
-    }
+    // a box header is at least 8 bytes
+    this._checkEntryCount(name, length, 8);
     this[name] = [];
     for (i = 0; i < length; i++) {
       this[name].push(ISOBox.parse(this));
@@ -877,7 +861,7 @@ ISOBox.prototype._boxProcessors['ctts'] = function() {
   this._procEntries('entries', this.entry_count, function(entry) {
     this._procEntryField(entry, 'sample_count', 'uint', 32);
     this._procEntryField(entry, 'sample_offset', (this.version === 1) ? 'int' : 'uint', 32);
-  });
+  }, 8);
 };
 
 // ISO/IEC 14496-12:2012 - 8.7.2 Data Reference Box
@@ -902,7 +886,7 @@ ISOBox.prototype._boxProcessors['elst'] = function() {
     this._procEntryField(entry, 'media_time',           'int',  (this.version === 1) ? 64 : 32);
     this._procEntryField(entry, 'media_rate_integer',   'int',  16);
     this._procEntryField(entry, 'media_rate_fraction',  'int',  16);
-  });
+  }, (this.version === 1) ? 20 : 12);
 };
 
 // ISO/IEC 23009-1:2014 - 5.10.3.3 Event Message Box
@@ -1085,7 +1069,7 @@ ISOBox.prototype._boxProcessors['prsl'] = function() {
   this._procField('num_entities_in_group', 'uint', 32);
   this._procEntries('entities', this.num_entities_in_group, function(entry) {
     this._procEntryField(entry, 'entity_id', 'uint', 32);
-  });
+  }, 4);
   if (this.flags & 0x1000) this._procField('preselection_tag', 'utf8string');
   if (this.flags & 0x2000) this._procField('selection_priority', 'uint', 8);
   if (this.flags & 0x4000) this._procField('interleaving_tag', 'utf8string');
@@ -1151,7 +1135,7 @@ ISOBox.prototype._boxProcessors['sidx'] = function() {
       entry.SAP_type = (entry.sap >> 28) & 0x00000007;
       entry.SAP_delta_time = (entry.sap  & 0x0FFFFFFF);
     }
-  });
+  }, 12);
 };
 
 // ISO/IEC 14496-12:2012 - 8.4.5.3 Sound Media Header Box
@@ -1170,8 +1154,8 @@ ISOBox.prototype._boxProcessors['ssix'] = function() {
     this._procSubEntries(subsegment, 'ranges', subsegment.ranges_count, function(range) {
       this._procEntryField(range, 'level', 'uint', 8);
       this._procEntryField(range, 'range_size', 'uint', 24);
-    });
-  });
+    }, 4);
+  }, 4);
 };
 
 // ISO/IEC 14496-12:2012 - 8.5.2 Sample Description Box
@@ -1193,7 +1177,7 @@ ISOBox.prototype._boxProcessors['stts'] = function() {
   this._procEntries('entries', this.entry_count, function(entry) {
     this._procEntryField(entry, 'sample_count', 'uint', 32);
     this._procEntryField(entry, 'sample_delta', 'uint', 32);
-  });
+  }, 8);
 };
 
 // ISO/IEC 14496-12:2015 - 8.7.7 Sub-Sample Information Box
@@ -1208,8 +1192,8 @@ ISOBox.prototype._boxProcessors['subs'] = function () {
       this._procEntryField(subsample, 'subsample_priority', 'uint', 8);
       this._procEntryField(subsample, 'discardable', 'uint', 8);
       this._procEntryField(subsample, 'codec_specific_parameters', 'uint', 32);
-    });
-  });
+    }, (this.version === 1) ? 10 : 8);
+  }, 6);
 };
 
 //ISO/IEC 23001-7:2011 - 8.2 Track Encryption Box
@@ -1255,13 +1239,15 @@ ISOBox.prototype._boxProcessors['tfra'] = function() {
     this.length_size_of_sample_num = (this.reserved & 0x00000003);
   }
   this._procField('number_of_entry', 'uint', 32);
+  var bytesPerEntry = (this.version === 1 ? 16 : 8) +
+    this.length_size_of_traf_num + this.length_size_of_trun_num + this.length_size_of_sample_num + 3;
   this._procEntries('entries', this.number_of_entry, function(entry) {
     this._procEntryField(entry, 'time', 'uint', (this.version === 1) ? 64 : 32);
     this._procEntryField(entry, 'moof_offset', 'uint', (this.version === 1) ? 64 : 32);
     this._procEntryField(entry, 'traf_number', 'uint', (this.length_size_of_traf_num + 1) * 8);
     this._procEntryField(entry, 'trun_number', 'uint', (this.length_size_of_trun_num + 1) * 8);
     this._procEntryField(entry, 'sample_number', 'uint', (this.length_size_of_sample_num + 1) * 8);
-  });
+  }, bytesPerEntry);
 };
 
 // ISO/IEC 14496-12:2012 - 8.3.2 Track Header Box
@@ -1300,13 +1286,10 @@ ISOBox.prototype._boxProcessors['trun'] = function() {
   this._procField('sample_count', 'uint', 32);
   if (this.flags & 0x1) this._procField('data_offset', 'int', 32);
   if (this.flags & 0x4) this._procField('first_sample_flags', 'uint', 32);
-  // Bytes per sample in this box: the sum of the present per-sample fields, or 0 when none are set and the sizes come
-  // from the tfhd/trex defaults. Used to bound sample_count against the box; see _checkEntryCount.
-  var bytesPerSample =
-    ((this.flags & 0x100) ? 4 : 0) +
-    ((this.flags & 0x200) ? 4 : 0) +
-    ((this.flags & 0x400) ? 4 : 0) +
-    ((this.flags & 0x800) ? 4 : 0);
+  var bytesPerSample = 0;
+  for (var flag = 0x100; flag <= 0x800; flag <<= 1) {
+    if (this.flags & flag) bytesPerSample += 4;
+  }
   this._procEntries('samples', this.sample_count, function(sample) {
     if (this.flags & 0x100) this._procEntryField(sample, 'sample_duration', 'uint', 32);
     if (this.flags & 0x200) this._procEntryField(sample, 'sample_size', 'uint', 32);

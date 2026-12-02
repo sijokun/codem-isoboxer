@@ -5,7 +5,7 @@ var ISOFile = function(arrayBuffer, options) {
     this._raw = new DataView(arrayBuffer);
   }
   if (options) {
-    this._maxEmptyEntryCount = options.maxEmptyEntryCount;
+    if (typeof options.maxEmptyEntryCount === 'number') this._maxEmptyEntryCount = options.maxEmptyEntryCount;
     this._skipEmptyEntryCountCheck = options.skipEmptyEntryCountCheck === true;
   }
 };
