@@ -60,9 +60,43 @@ ISOBox.prototype._procFullBox = function() {
   this._procField('flags', 'uint', 24);
 };
 
-ISOBox.prototype._procEntries = function(name, length, fn) {
+// Reject an entry count too large to fit the box before looping on it, so a crafted count cannot drive an unbounded
+// allocation. When entries have a known size, cap at remaining / bytesPerEntry; when they have none (a 'trun' using the
+// tfhd/trex defaults, e.g. constant frame size audio), cap at one per byte of the buffer, shared across boxes so many
+// small boxes can't each claim it. See maxEmptyEntryCount / skipEmptyEntryCountCheck.
+ISOBox.prototype._checkEntryCount = function(name, length, bytesPerEntry) {
+  var root = this._root;
+  if (root._skipEmptyEntryCountCheck) return;
+
+  var remaining = this._raw.byteLength - (this._cursor.offset - this._offset);
+
+  if (bytesPerEntry > 0) {
+    var maxEntries = Math.floor(remaining / bytesPerEntry);
+    if (length > maxEntries) {
+      throw new Error('ISOBoxer: \'' + this.type + '\' box declares ' + length + ' entries for \'' + name +
+        '\' of ' + bytesPerEntry + ' byte(s) each, but only ' + remaining + ' byte(s) remain in the box');
+    }
+    return;
+  }
+
+  if (length <= remaining) return;
+
+  var customLimit = root._maxEmptyEntryCount;
+  var limit = (typeof customLimit === 'number' && customLimit >= 0) ? customLimit : this._raw.buffer.byteLength;
+  var total = (root._emptyEntryCount || 0) + length;
+
+  if (total > limit) {
+    throw new Error('ISOBoxer: \'' + this.type + '\' box declares ' + length + ' entries for \'' + name +
+      '\', but only ' + remaining + ' byte(s) remain in the box, and ' + total + ' entries without data in the file' +
+      ' exceed the limit of ' + limit);
+  }
+  root._emptyEntryCount = total;
+};
+
+ISOBox.prototype._procEntries = function(name, length, fn, bytesPerEntry) {
   var i;
   if (this._parsing) {
+    this._checkEntryCount(name, length, bytesPerEntry);
     this[name] = [];
     for (i = 0; i < length; i++) {
       this[name].push({});
@@ -78,9 +112,10 @@ ISOBox.prototype._procEntries = function(name, length, fn) {
   // @endif
 };
 
-ISOBox.prototype._procSubEntries = function(entry, name, length, fn) {
+ISOBox.prototype._procSubEntries = function(entry, name, length, fn, bytesPerEntry) {
   var i;
   if (this._parsing) {
+    this._checkEntryCount(name, length, bytesPerEntry);
     entry[name] = [];
     for (i = 0; i < length; i++) {
       entry[name].push({});
@@ -110,6 +145,12 @@ ISOBox.prototype._procEntryField = function (entry, name, type, size) {
 ISOBox.prototype._procSubBoxes = function(name, length) {
   var i;
   if (this._parsing) {
+    // Every sub-box needs at least an 8 byte header, so reject a count that can't fit (over-reading does not throw).
+    var remaining = this._raw.byteLength - (this._cursor.offset - this._offset);
+    if (length * 8 > remaining) {
+      throw new Error('ISOBoxer: \'' + this.type + '\' box declares ' + length + ' boxes for \'' + name +
+        '\', but only ' + remaining + ' byte(s) remain in the box');
+    }
     this[name] = [];
     for (i = 0; i < length; i++) {
       this[name].push(ISOBox.parse(this));

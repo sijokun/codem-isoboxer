@@ -128,6 +128,19 @@ Basic support for incomplete buffers is also available. Boxes and containers tha
 will be marked with an `_incomplete` property. You can simply add new data to the `ArrayBuffer` when it becomes available and
 re-parse the buffer.
 
+Entry counts are read from the file, so a crafted box can claim more entries than it has bytes and exhaust memory. Entries that
+carry data are bounded by the box size. Some entries carry none, such as the samples of a `trun` box that relies on the `tfhd`
+or `trex` defaults (common for constant frame size audio: E-AC-3, AC-3, AC-4, DTS, MPEG-1/2 audio, constant bitrate Opus); these
+are limited to one per byte of the buffer, across all boxes. Set your own limit with `maxEmptyEntryCount`, for example a higher
+one when the buffer holds no sample data (a `moof` without its `mdat`), or a lower one for untrusted input in a constrained
+environment:
+
+    var parsedFile = ISOBoxer.parseBuffer(arrayBuffer, { maxEmptyEntryCount: 1000000 });
+
+`skipEmptyEntryCountCheck` disables the limit. Use it only for trusted data, as a small box can then claim billions of entries:
+
+    var parsedFile = ISOBoxer.parseBuffer(arrayBuffer, { skipEmptyEntryCountCheck: true });
+
 ### NodeJS
 
 Does it work in NodeJS? Well, it's really meant to be run in a web browser, but since Node supports most features it shouldn't be
